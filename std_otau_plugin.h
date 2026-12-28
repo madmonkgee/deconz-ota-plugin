@@ -9,6 +9,7 @@
 #include <deconz/zcl.h>
 #include <deconz/node_interface.h>
 #include <deconz/node_event.h>
+#include <deconz/n_downloader.h>
 
 #define ONOFF_CLUSTER_ID 0x0006
 #define LEVEL_CLUSTER_ID 0x0008
@@ -105,7 +106,7 @@ public Q_SLOTS:
     void downloadTimerFired();
     void downloadRequestIndex();
     void downloadedStoreIndex(const uint8_t *data, unsigned size);
-    void downloadedStoreOtaFile(const uint8_t *data, unsigned size);
+    void downloadedStoreOtaFile(N_DownloadData *dd);
     void markOtauActivity(const deCONZ::Address &address);
     void createLocalFileIndex();
 
