@@ -1,5 +1,6 @@
 #include <QDebug>
 #include <QDir>
+#include <QFileInfo>
 #include <QSettings>
 #include <QtPlugin>
 #include <QTimer>
@@ -712,6 +713,19 @@ bool StdOtauPlugin::checkForUpdateImageImage(OtauNode *node)
                     continue;
 
                 updateFile = path;
+                const QString resolved = QFileInfo(updateFile).canonicalFilePath();
+                const QString imgRoot = QDir(m_imgPath).canonicalPath();
+                const QString dataRoot = QDir(deCONZ::getStorageLocation(deCONZ::ApplicationsDataLocation) + QLatin1String("/otau")).canonicalPath();
+                const bool inImgRoot = !imgRoot.isEmpty() &&
+                    (resolved == imgRoot || resolved.startsWith(imgRoot + QLatin1Char('/')));
+                const bool inDataRoot = !dataRoot.isEmpty() &&
+                    (resolved == dataRoot || resolved.startsWith(dataRoot + QLatin1Char('/')));
+                if (resolved.isEmpty() || !(inImgRoot || inDataRoot))
+                {
+                    updateFile = QString();
+                    continue;
+                }
+                updateFile = resolved;
                 if (QFile::exists(updateFile))
                     break;
 
@@ -948,7 +962,7 @@ static void downloadOtaFileCallback(N_DownloadData *dd)
     StdOtauPlugin *q = static_cast<StdOtauPlugin*>(dd->user);
     if (dd->status == N_DownloadDone)
     {
-        q->downloadedStoreOtaFile(dd->data, dd->data_size);
+        q->downloadedStoreOtaFile(dd);
     }
     else
     {
@@ -1263,32 +1277,76 @@ void StdOtauPlugin::downloadedStoreIndex(const uint8_t *data, unsigned int size)
     }
 }
 
-void StdOtauPlugin::downloadedStoreOtaFile(const uint8_t *data, unsigned int size)
+void StdOtauPlugin::downloadedStoreOtaFile(N_DownloadData *dd)
 {
+    if (!dd || dd->handle != m_downloadHandle)
+        return;
+
     if (m_downloadState != DownloadStateWaitOtaFileResponse)
         return; // should not happen
 
     if (m_downloads.empty())
         return; // should not happen
 
+    const uint8_t *data = dd->data;
+    const unsigned int size = dd->data_size;
+
     DownloadOtaFile dl = m_downloads.front();
     m_downloads.front() = m_downloads.back();
     m_downloads.pop_back();
 
-    QString filePath = m_imgPath + "/" + dl.fileName.c_str();
+    const QString fileName = QFileInfo(QString::fromStdString(dl.fileName)).fileName();
+    if (fileName.isEmpty() || fileName != QString::fromStdString(dl.fileName))
+    {
+        DBG_Printf(DBG_ERROR, "OTAU: rejected download file name\n");
+        createLocalFileIndex();
+        m_downloadState = DownloadStateRequestOtaFile;
+        m_downloadTimer->start(50);
+        return;
+    }
+    QString filePath = m_imgPath + "/" + fileName;
+    bool stored = false;
 
     if (data && 512 < size)
     {
-        if (QFile::exists(filePath))
-            QFile::remove(filePath);
-
-        DBG_Printf(DBG_OTA, "OTAU: downloaded %s: %u kB\n", dl.fileName.c_str(), size / 1000);
-        QFile f(filePath);
-        if (f.open(QFile::ReadWrite))
+        uint8_t hash[U_SHA512_HASH_SIZE];
+        U_Sha512(data, size, hash);
+        char hashHex[U_SHA512_HASH_SIZE * 2 + 1];
+        for (unsigned i = 0; i < U_SHA512_HASH_SIZE; i++)
         {
-            f.write((const char*)data, size);
-            f.close();
+            static const char hex[] = "0123456789abcdef";
+            hashHex[i * 2] = hex[hash[i] >> 4];
+            hashHex[i * 2 + 1] = hex[hash[i] & 0x0f];
         }
+        hashHex[U_SHA512_HASH_SIZE * 2] = '\0';
+
+        if (QString::fromStdString(dl.sha512).compare(QLatin1String(hashHex), Qt::CaseInsensitive) != 0)
+        {
+            DBG_Printf(DBG_ERROR, "OTAU: downloaded file hash mismatch for %s\n", dl.fileName.c_str());
+        }
+        else
+        {
+            if (QFile::exists(filePath))
+                QFile::remove(filePath);
+
+            DBG_Printf(DBG_OTA, "OTAU: downloaded %s: %u kB\n", dl.fileName.c_str(), size / 1000);
+            QFile f(filePath);
+            if (f.open(QFile::ReadWrite))
+            {
+                const qint64 written = f.write(reinterpret_cast<const char*>(data), size);
+                f.close();
+                stored = written == static_cast<qint64>(size);
+                if (!stored)
+                {
+                    QFile::remove(filePath);
+                }
+            }
+        }
+    }
+
+    if (!stored)
+    {
+        DBG_Printf(DBG_ERROR, "OTAU: failed to store downloaded file %s\n", dl.fileName.c_str());
     }
 
     createLocalFileIndex();
@@ -1935,6 +1993,18 @@ void StdOtauPlugin::imageBlockRequest(const deCONZ::ApsDataIndication &ind, cons
     node->refreshTimeout();
     invalidateUpdateEndRequest(node);
 
+    if (zclFrame.payload().size() < 10)
+    {
+        DBG_Printf(DBG_OTA, "OTAU: image block request invalid payload length %d\n", zclFrame.payload().size());
+        return;
+    }
+
+    if ((static_cast<quint8>(zclFrame.payload().at(0)) & 0x01) && zclFrame.payload().size() < 18)
+    {
+        DBG_Printf(DBG_OTA, "OTAU: image block request truncated IEEE address\n");
+        return;
+    }
+
     QDataStream stream(zclFrame.payload());
     stream.setByteOrder(QDataStream::LittleEndian);
 
@@ -2191,6 +2261,12 @@ void StdOtauPlugin::imagePageRequest(const deCONZ::ApsDataIndication &ind, const
 
     node->refreshTimeout();
     invalidateUpdateEndRequest(node);
+
+    if (zclFrame.payload().size() < 18)
+    {
+        DBG_Printf(DBG_OTA, "OTAU: image page request invalid payload length %d\n", zclFrame.payload().size());
+        return;
+    }
 
     QDataStream stream(zclFrame.payload());
     stream.setByteOrder(QDataStream::LittleEndian);

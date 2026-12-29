@@ -1,6 +1,7 @@
 #include <QDataStream>
 #include <QIODevice>
 #include <deconz.h>
+#include <deconz/util.h>
 #include "otau_file.h"
 
 #define MANDATORY_HEADER_LENGTH 56
@@ -226,6 +227,11 @@ bool OtauFile::fromArray(const QByteArray &arr)
 
         if (sub.length > arr.size() - offset - processedLength)
         {
+            if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1)
+            {
+                DBG_Printf(DBG_OTA, "OTAU: truncated sub-element\n");
+                return false;
+            }
             size = arr.size() - offset - processedLength;
         }
         else
